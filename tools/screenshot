@@ -152,7 +152,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == "/control/querylog":
-            rows = [e for e in self.log if q.get("search", "") in e["client"] + e["question"]["name"]]
+            s = q.get("search", "").lower()  # like AdGuard: domain, client IP or client name, any case
+            rows = [e for e in self.log if any(s in f.lower() for f in
+                    (e["client"], e["question"]["name"], (e.get("client_info") or {}).get("name", "")))]
             if q.get("older_than"):
                 rows = [e for e in rows if e["time"] < q["older_than"]]
             rows = rows[:int(q.get("limit", 500))]
