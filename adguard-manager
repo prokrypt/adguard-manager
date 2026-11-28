@@ -972,13 +972,14 @@ class LogView:
             and len(self.all) < KEEP
 
     def deep_term(self):
-        """The typed term the server searches for older entries: the first wanted one, in the
+        """The typed term the server searches for older entries: the longest wanted one (usually
+        the rarest, so a page holds the most matches; the server can't AND terms), in the
         all-clients view only (a client view's server search is already the client). The
         server matches it, case-insensitively, in the domain, client IP or client name, like
         the local filter."""
         if self.search:
             return ""
-        return next((t for t, wanted in terms(self.typed) if wanted), "")
+        return max((t for t, wanted in terms(self.typed) if wanted), key=len, default="")
 
     def deep_record(self):
         """self.deep if it is for the typed term and still continues the loaded list."""
