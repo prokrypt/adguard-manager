@@ -4,7 +4,8 @@
 Keys are function keys: F2 custom rules manager, F3 filter by client, F4 ignore a domain
 (on a greyed row: un-ignore; the ignored list is the last item of its menu), F5 refresh,
 F6 block/unblock (or block the answer IPs or CNAMEs, or remove the custom rule that blocked it), F7 show/hide ignored queries, F8 auto-refresh interval, F9 log out, F10 or Ctrl+Q quit.
-Typing filters the list (domain, client name or IP); Esc clears it.
+Typing filters the list (domain, client name or IP); Esc clears it. Space-separated terms
+must all match ("ads tv": ads AND tv), and "-term" leaves out matches ("google -dns").
 On the selected row, clicking the client filters by it and clicking a domain label
 picks it and its parent domains for F4/F6. Keys: Right picks the domain (again: shorter),
 Left a longer part or the client (Left on a picked client while filtering by client shows all
@@ -356,6 +357,25 @@ def message(scr, text):
     scr.refresh()
 
 
+def terms(typed):
+    """Parse type-to-filter text into [(term, wanted)]: space-separated terms are ANDed,
+    "-term" means NOT term. Case-insensitive. A bare "-" is skipped (half-typed "-ads"),
+    so the list doesn't blank while typing. Parse once per key, then call matches() per row."""
+    out = []
+    for t in typed.lower().split():
+        neg = t.startswith("-")
+        t = t[1:] if neg else t
+        if t:
+            out.append((t, not neg))
+    return out
+
+
+def matches(tms, *fields):
+    """True if every term is (or, for "-term", isn't) a substring of some field.
+    Fields must already be lowercase."""
+    return all(any(t in f for f in fields) == wanted for t, wanted in tms)
+
+
 def choose(scr, title, items, hint="Type to filter  Enter: choose  Esc/F10: cancel"):
     """Popup list; returns the chosen index into items, or None."""
     try:
@@ -370,7 +390,8 @@ def _choose(scr, title, items, hint):
     typed = ""
     pad = PAD
     while True:
-        shown = [i for i, item in enumerate(items) if typed.lower() in item.lower()]
+        tms = terms(typed)
+        shown = [i for i, item in enumerate(items) if matches(tms, item.lower())]
         sel = min(sel, max(0, len(shown) - 1))
         h, w = scr.getmaxyx()
         bw = min(w - 2, max(len(title), len(hint), *(len(i) for i in items)) + 6)
@@ -493,8 +514,8 @@ class RulesView:
 
     def apply(self, keep=None, jump_end=False):
         """rows = (index, rule) pairs matching the typed filter."""
-        t = self.typed.lower()
-        self.rows = [(i, r) for i, r in enumerate(self.rules) if t in r.lower()]
+        tms = terms(self.typed)
+        self.rows = [(i, r) for i, r in enumerate(self.rules) if matches(tms, r.lower())]
         if jump_end:
             self.sel = max(0, len(self.rows) - 1)
         elif keep is not None:
@@ -570,7 +591,7 @@ class RulesView:
         if new in (r.strip() for r in self.rules):
             self.msg = f"{new} is already there"
             return
-        if self.typed and self.typed.lower() not in new.lower():
+        if not matches(terms(self.typed), new.lower()):
             self.typed = ""  # make sure the new rule is visible
         self.rules.append(new)
         self.changed("add", None, new, f"Added {new}")
@@ -817,7 +838,7 @@ class LogView:
         jump=True puts the selection straight on `keep` (filter changed);
         otherwise new rows came in on top and the view shifts with them."""
         ip = self.client[0] if self.client else None
-        t, ign = self.typed.lower(), set(self.ignore)
+        t, ign = terms(self.typed), set(self.ignore)
         old = len(self.rows)
         rows, hidden, at = [], 0, None
         for e in self.all:  # up to KEEP entries on every key typed: one pass, nothing recomputed
@@ -827,7 +848,7 @@ class LogView:
                 hidden += 1
                 if not self.show_ign:
                     continue
-            if t and not (t in qname(e) or t in client_name(e).lower() or t in e.get("client", "")):
+            if t and not matches(t, qname(e), client_name(e).lower(), e.get("client", "")):
                 continue
             if e is keep:
                 at = len(rows)
