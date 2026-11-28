@@ -209,8 +209,10 @@ def main():
     p.add_argument("--size", default="120x34")
     p.add_argument("--new-every", type=float, metavar="SECS", help="add a query to the log every SECS seconds (shows refreshes)")
     p.add_argument("--slow", type=float, default=0, metavar="SECS", help="the fake server takes SECS seconds to answer each request")
+    p.add_argument("--entries", type=int, default=60, metavar="N", help="queries in the fake log (over 500 shows loading older entries)")
     a = p.parse_args()
     Fake.slow = a.slow
+    Fake.log = sample_log(a.entries)
     cols, rows = map(int, a.size.split("x"))
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
