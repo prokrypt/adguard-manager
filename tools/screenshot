@@ -133,6 +133,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     log = sample_log()
     rules = list(RULES)
     slow = 0  # --slow: seconds before each answer
+    requests = []  # query log requests the app made, for --requests
 
     def log_message(self, *a):
         pass
@@ -152,7 +153,10 @@ class Fake(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == "/control/querylog":
-            rows = [e for e in self.log if q.get("search", "") in e["client"] + e["question"]["name"]]
+            Fake.requests.append(u.query)
+            s = q.get("search", "").lower()  # like AdGuard: domain, client IP or client name, any case
+            rows = [e for e in self.log if any(s in f.lower() for f in
+                    (e["client"], e["question"]["name"], (e.get("client_info") or {}).get("name", "")))]
             if q.get("older_than"):
                 rows = [e for e in rows if e["time"] < q["older_than"]]
             rows = rows[:int(q.get("limit", 500))]
@@ -209,6 +213,7 @@ def main():
     p.add_argument("--size", default="120x34")
     p.add_argument("--new-every", type=float, metavar="SECS", help="add a query to the log every SECS seconds (shows refreshes)")
     p.add_argument("--slow", type=float, default=0, metavar="SECS", help="the fake server takes SECS seconds to answer each request")
+    p.add_argument("--requests", action="store_true", help="after the screen, list the query log requests the app made")
     p.add_argument("--entries", type=int, default=60, metavar="N", help="queries in the fake log (over 500 shows loading older entries)")
     a = p.parse_args()
     Fake.slow = a.slow
@@ -264,6 +269,8 @@ def main():
     pump(0.5)
     render(screen, a.out)
     print("\n".join(screen.display))
+    if a.requests:
+        print("\n".join(urllib.parse.unquote_plus(r) for r in Fake.requests))
     os.kill(pid, signal.SIGKILL)
     os.waitpid(pid, 0)
 
