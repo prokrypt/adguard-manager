@@ -16,6 +16,7 @@ logged out.
 """
 import concurrent.futures
 import curses
+import http.client
 import json
 import os
 import sys
@@ -76,6 +77,8 @@ class Api:
             raise RuntimeError(f"{self.url}: {e.reason}")
         except TimeoutError:
             raise RuntimeError(f"{self.url}: timed out after {TIMEOUT}s")
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            raise RuntimeError(f"{self.url}: {e}")  # reset, cut off or malformed reply
 
     def login(self, name, password):
         resp, _ = self.request("/control/login", {"name": name, "password": password})
