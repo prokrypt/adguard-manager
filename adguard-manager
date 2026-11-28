@@ -790,8 +790,8 @@ class LogView:
         self.bottom = set() # searches whose oldest entry is the server's oldest: no older fetches
         self.older_after = 0.0  # monotonic time before which no older fetch starts (back-off after an error)
         self.typed_at = 0.0  # monotonic time of the last typed key, for TYPE_PAUSE
-        # [term, key of the loaded list's oldest entry, entries, done]: server-searched entries
-        # older than the loaded list, for the typed filter; see deep_term()
+        # [terms searched, key of the loaded list's oldest entry, entries, done]: server-searched
+        # entries older than the loaded list, for the typed filter; see deep_term(), deep_record()
         self.deep = None
         self.auto = AUTO[0]
         self.last = 0.0     # time of the last refresh
@@ -955,7 +955,8 @@ class LogView:
         d[2] = d[2] + page
         d[3] = len(page) < OLDER or not older
         self.apply(self.current())
-        self.msg = (f"{len(page)} older with {d[0]}; " if page else f"no older with {d[0]}; ") + self.msg
+        t = d[0][-1]
+        self.msg = (f"{len(page)} older with {t}; " if page else f"no older with {t}; ") + self.msg
 
     def end_in_view(self):
         """The end of the list is on screen: scrolled to the bottom, or a filter (typed, client,
@@ -982,9 +983,15 @@ class LogView:
         return max((t for t, wanted in terms(self.typed) if wanted), key=len, default="")
 
     def deep_record(self):
-        """self.deep if it is for the typed term and still continues the loaded list."""
+        """self.deep if it still continues the loaded list and every term it was searched with
+        is part of a wanted typed term. Each shown row must contain that term, and the rows it
+        fetched hold all rows containing it over the time they cover, so none are missing:
+        "net" -> "net face" -> "net facebook" keeps them and fetching goes on with the longest
+        term. Backspacing a term away (or typing an unrelated one alone) starts over."""
         d = self.deep
-        if d and self.all and d[0] == self.deep_term() and d[1] == key(self.all[-1]):
+        wanted = [t for t, w in terms(self.typed) if w]
+        if d and self.all and d[1] == key(self.all[-1]) and not self.search and \
+                all(any(u in w for w in wanted) for u in d[0]):
             return d
         return None
 
@@ -997,7 +1004,7 @@ class LogView:
         TYPE_PAUSE after typing, until the server has none older or KEEP of them are held."""
         if not self.deep_term() or time.monotonic() < self.typed_at + TYPE_PAUSE:
             return False
-        d = self.deep_record()
+        d = self.deep_record()  # done for "face" means done for "faceb" too
         return self.end_in_view() and self.search not in self.bottom and \
             not (d and (d[3] or len(d[2]) >= KEEP))
 
@@ -1038,10 +1045,12 @@ class LogView:
             elif self.want_older() and not (self.asked or auto_due):
                 kind, fn, args = "older", self.api.querylog, (OLDER, search, self.all[-1].get("time", ""))
             elif self.want_deep() and not (self.asked or auto_due):
-                base = self.deep_record()
+                base, term = self.deep_record(), self.deep_term()
                 if not base:
-                    base = self.deep = [self.deep_term(), key(self.all[-1]), [], False]
-                kind, fn, args = "deep", self.api.querylog, (OLDER, base[0], (base[2] or self.all)[-1].get("time", ""))
+                    base = self.deep = [[], key(self.all[-1]), [], False]
+                if term not in base[0]:
+                    base[0].append(term)
+                kind, fn, args = "deep", self.api.querylog, (OLDER, term, (base[2] or self.all)[-1].get("time", ""))
             else:  # new entries first, older pages after
                 self.last = time.monotonic()
                 kind, fn, args = (("new", fetch_new, (self.api, search, self.all)) if self.all else
