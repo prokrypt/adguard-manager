@@ -104,6 +104,8 @@ SAMPLE = [  # name, reason, rule, client index, type
     ("i.ytimg.com", "NotFilteredNotFound", None, 1, "AAAA"),
 ]
 
+RULES = ["@@||cdn.jsdelivr.net^", "||doubleclick.net^", "# local", "||telemetry.tv-vendor.example^"]
+
 
 def sample_log(n=60):
     out, now = [], time.time()
@@ -117,7 +119,7 @@ def sample_log(n=60):
              "status": "NOERROR", "elapsedMs": "%.1f" % (3 + i % 7 * 4.3), "cached": i % 3 == 0,
              "upstream": "" if blocked or i % 3 == 0 else "https://dns.quad9.net/dns-query",
              "answer": [{"type": "A", "value": "0.0.0.0" if blocked else "93.184.216.%d" % (i % 250), "ttl": 300}],
-             "rules": [{"text": rule, "filter_list_id": 0 if rule.startswith("@@") else 1}] if rule else []}
+             "rules": [{"text": rule, "filter_list_id": 0 if rule in RULES else 1}] if rule else []}
         if name == "www.google.com":
             e["answer"][:0] = [{"type": "CNAME", "value": "www3.l.google.com.", "ttl": 300},
                                {"type": "CNAME", "value": "edge.gvt1.net.", "ttl": 300}]
@@ -129,7 +131,7 @@ def sample_log(n=60):
 
 class Fake(http.server.BaseHTTPRequestHandler):
     log = sample_log()
-    rules = ["@@||cdn.jsdelivr.net^", "||doubleclick.net^", "# local", "||telemetry.tv-vendor.example^"]
+    rules = list(RULES)
     slow = 0  # --slow: seconds before each answer
 
     def log_message(self, *a):

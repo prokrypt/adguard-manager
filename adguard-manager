@@ -1189,10 +1189,10 @@ class LogView:
         name = qname(cur)
         unblock = verdict(cur)[0] == "BLOCK"
         opts = [self.part[1]] if self.part else levels(name)
-        rules = self.api.user_rules()
-        # Unblock offers first to remove the custom rules that blocked this row.
-        mine = [t for t in dict.fromkeys(r.get("text", "") for r in cur.get("rules") or [])
-                if unblock and not t.startswith("@@") and t in (r.strip() for r in rules)]
+        # Unblock offers first to remove the custom rules (list 0) that blocked this row.
+        mine = [t for t in dict.fromkeys(r.get("text", "") for r in cur.get("rules") or []
+                                         if r.get("filter_list_id") == 0)
+                if unblock and t and not t.startswith("@@")]
         ips = [] if unblock else [a["value"] for a in cur.get("answer") or [] if a.get("type") in ("A", "AAAA")]
         cnames = [] if unblock else list(dict.fromkeys(a["value"].lower().rstrip(".") for a in cur.get("answer") or []
                                                        if a.get("type") == "CNAME"))
@@ -1209,9 +1209,13 @@ class LogView:
             return
         if i >= len(mine) + len(opts):
             return self.add_blocks(cur, extra[i - len(mine) - len(opts)][1])
+        rules = self.api.user_rules()  # read after the menu, so edits made meanwhile are kept
         ops = []
         if i < len(mine):
-            at = next(j for j, r in enumerate(rules) if r.strip() == mine[i])
+            at = next((j for j, r in enumerate(rules) if r.strip() == mine[i]), None)
+            if at is None:
+                self.msg = f"No change: {mine[i]} is already gone"
+                return
             ops.append(("del", rules.pop(at), at))
             self.api.set_user_rules(rules)
             return self.f6_done(cur, name, ops)
