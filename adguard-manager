@@ -891,9 +891,18 @@ class LogView:
         keep, msg = self.current(), self.msg
         # The server's search also matches domains, so apply() narrows it to the client.
         rows = new + self.all if complete else new
-        if len(rows) > KEEP or not complete:
+        cut = KEEP
+        if complete and self.rows:
+            # Never cut what is on screen or above it: scrolled down in a busy log, every refresh
+            # would drop the rows being read. The list may grow past KEEP meanwhile; the first
+            # refresh after scrolling back up trims it.
+            last = self.rows[min(len(self.rows), self.top + self.body) - 1]  # oldest row on screen
+            at = next((i for i, e in enumerate(self.all) if e is last), None)
+            if at is not None:
+                cut = max(cut, len(new) + at + 1)
+        if len(rows) > cut or not complete:
             self.bottom.discard(self.search)  # the oldest entries were cut off: the server has older again
-        self.cache[self.search] = rows[:KEEP]
+        self.cache[self.search] = rows[:cut]
         if not complete:
             self.more.pop(self.search, None)
         self.apply(keep)
@@ -927,7 +936,7 @@ class LogView:
         """A page past the first load, asked for by want_older()."""
         if len(page) < OLDER or not older:
             self.bottom.add(self.search)
-        self.cache[self.search] = (self.all + page)[:KEEP]
+        self.cache[self.search] = self.all + page  # not cut to KEEP: that would drop what was just fetched
         self.apply(self.current())
         self.msg = (f"{len(page)} older; " if page else "no older entries; ") + self.msg
 
