@@ -40,6 +40,7 @@ DETAIL_ROWS = 8      # details pane below the list (plus its separator line); gr
 AUTO = (5, 10, 30, 0)    # F8 cycles the auto-refresh interval in seconds (0 = off)
 PAGES = (20, 100, 500)  # refresh page sizes: small first, bigger only for a long gap
 KEEP = 5000          # entries kept in memory per view
+OLDER = 500          # page size for entries older than the first load, fetched while the list's end is on screen
 CLIENT_MAX = 24      # widest the client column gets; longer names end in "..."
 PAD = 4              # rows kept visible above and below the selection while scrolling
 
@@ -785,6 +786,8 @@ class LogView:
         self.lists_job = None  # Future for the filter list names, loaded once in the background
         self.lists = {}     # filter list id -> name, for the details pane
         self.more = {}      # search string -> older_than cursor while the first load continues
+        self.bottom = set() # searches whose oldest entry is the server's oldest: no older fetches
+        self.older_after = 0.0  # monotonic time before which no older fetch starts (back-off after an error)
         self.auto = AUTO[0]
         self.last = 0.0     # time of the last refresh
         self.cache = {}     # search string -> entries, so switching views only fetches the gap
@@ -887,7 +890,19 @@ class LogView:
     def got_new(self, new, complete, auto=False):
         keep, msg = self.current(), self.msg
         # The server's search also matches domains, so apply() narrows it to the client.
-        self.cache[self.search] = (new + self.all if complete else new)[:KEEP]
+        rows = new + self.all if complete else new
+        cut = KEEP
+        if complete and self.rows:
+            # Never cut what is on screen or above it: scrolled down in a busy log, every refresh
+            # would drop the rows being read. The list may grow past KEEP meanwhile; the first
+            # refresh after scrolling back up trims it.
+            last = self.rows[min(len(self.rows), self.top + self.body) - 1]  # oldest row on screen
+            at = next((i for i, e in enumerate(self.all) if e is last), None)
+            if at is not None:
+                cut = max(cut, len(new) + at + 1)
+        if len(rows) > cut or not complete:
+            self.bottom.discard(self.search)  # the oldest entries were cut off: the server has older again
+        self.cache[self.search] = rows[:cut]
         if not complete:
             self.more.pop(self.search, None)
         self.apply(keep)
@@ -900,6 +915,8 @@ class LogView:
         """First page only: enough to fill the screen. got_more() adds the rest."""
         self.cache[self.search] = page
         self.more[self.search] = older if len(page) == FIRST_PAGES[0] and older else None
+        if not self.more[self.search]:
+            self.bottom.add(self.search)
         self.apply()
 
     def got_more(self, page, older):
@@ -909,12 +926,32 @@ class LogView:
         # full pages: whatever comes back is kept, even past LOG_LIMIT
         done = len(page) < FIRST_PAGES[-1] or not older or len(rows) >= LOG_LIMIT
         self.more[self.search] = None if done else older
+        if len(page) < FIRST_PAGES[-1] or not older:
+            self.bottom.add(self.search)  # stopped by the server, not by LOG_LIMIT
         self.apply(self.current())
         if not done:
             self.msg = f"loading {len(rows)}/{LOG_LIMIT}… " + self.msg
 
+    def got_older(self, page, older):
+        """A page past the first load, asked for by want_older()."""
+        if len(page) < OLDER or not older:
+            self.bottom.add(self.search)
+        self.cache[self.search] = self.all + page  # not cut to KEEP: that would drop what was just fetched
+        self.apply(self.current())
+        self.msg = (f"{len(page)} older; " if page else "no older entries; ") + self.msg
+
+    def want_older(self):
+        """Older entries are wanted while the end of the list is on screen: scrolled to the
+        bottom, or a filter (typed, client, ignore list) leaves the screen part empty.
+        Not during the first load, past KEEP, once the server has nothing older, or for 30s
+        after a failed older fetch."""
+        search = self.search
+        return bool(self.all) and not self.more.get(search) and search not in self.bottom \
+            and len(self.all) < KEEP and self.top + self.body >= len(self.rows) \
+            and time.monotonic() >= self.older_after
+
     def due(self):
-        return self.asked or bool(self.more.get(self.search)) or \
+        return self.asked or bool(self.more.get(self.search)) or self.want_older() or \
             bool(self.auto) and time.monotonic() >= self.last + self.auto
 
     def wait_ms(self):
@@ -940,12 +977,15 @@ class LogView:
             if not self.due():
                 return
             search = self.search
-            if self.asked or not self.more.get(search):  # new entries first, older pages after
+            auto_due = bool(self.auto) and time.monotonic() >= self.last + self.auto
+            if self.more.get(search) and not self.asked:
+                kind, fn, args = "more", self.api.querylog, (FIRST_PAGES[-1], search, self.more[search])
+            elif self.want_older() and not (self.asked or auto_due):
+                kind, fn, args = "older", self.api.querylog, (OLDER, search, self.all[-1].get("time", ""))
+            else:  # new entries first, older pages after
                 self.last = time.monotonic()
                 kind, fn, args = (("new", fetch_new, (self.api, search, self.all)) if self.all else
                                   ("first", self.api.querylog, (FIRST_PAGES[0], search)))
-            else:
-                kind, fn, args = "more", self.api.querylog, (FIRST_PAGES[-1], search, self.more[search])
             self.job = (kind, search, self.cache.get(search), in_thread(fn, *args), time.monotonic())
             return
         kind, search, base, fut, _ = self.job
@@ -954,7 +994,7 @@ class LogView:
         self.job = None
         if search != self.search or self.cache.get(search) is not base:
             return  # a client switch or new rows replaced the list meanwhile; fetch again later
-        manual = self.asked and kind != "more"
+        manual = self.asked and kind not in ("more", "older")
         if manual:
             self.asked = False
         try:
@@ -962,11 +1002,15 @@ class LogView:
         except RuntimeError as e:
             if kind == "more":
                 self.more[search] = None
+            elif kind == "older":
+                self.older_after = time.monotonic() + 30  # retry later, not in a tight loop
             self.msg = str(e)
             self.last = time.monotonic()  # retry after a full interval, not in a tight loop
             return
         if kind == "more":
             self.got_more(*got)
+        elif kind == "older":
+            self.got_older(*got)
         elif kind == "first":
             self.got_first(*got)
         else:
