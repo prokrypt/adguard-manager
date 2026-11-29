@@ -801,6 +801,7 @@ class LogView:
         # per set of terms searched: {"used": [terms], "anchor": key of the list's oldest entry,
         # "rows", "cursor": older_than for the next page, "done"}; see deep_record()
         self.deep = []
+        self.common = set()  # typed terms whose server search filled a record: too common to search with
         self.auto = AUTO[0]
         self.last = 0.0     # time of the last refresh
         self.cache = {}     # search string -> entries, so switching views only fetches the gap
@@ -1001,18 +1002,41 @@ class LogView:
         """Older entries of the view itself, while its end is on screen and no term is typed
         (with one, want_deep() asks the server for matching entries only). Not past KEEP, or
         once the server has nothing older."""
-        return self.end_in_view() and not self.deep_term() and self.search not in self.bottom \
+        typing = any(w for _, w in terms(self.typed))
+        return self.end_in_view() and not typing and self.search not in self.bottom \
             and len(self.all) < KEEP
 
     def deep_term(self):
         """The typed term the server searches for older entries: the longest wanted one (usually
-        the rarest, so a page holds the most matches; the server can't AND terms), in the
-        all-clients view only (a client view's server search is already the client). The
-        server matches it, case-insensitively, in the domain, client IP or client name, like
-        the local filter."""
-        if self.search:
-            return ""
-        return max((t for t, wanted in terms(self.typed) if wanted), key=len, default="")
+        the rarest, so a page holds the most matches; the server can't AND terms), skipping
+        terms too common for that (see self.common). The server matches it, case-insensitively,
+        in the domain, client IP or client name, like the local filter."""
+        # (In a client view too: the server can't AND the client with the term, but apply() drops
+        # other clients' rows, and a typed term is usually far rarer than a busy client: the router
+        # forwards ~14k queries a day, so KEEP of its own entries reach back only ~8h.)
+        # A term whose search already filled a record (KEEP rows, as "opnsense.lan" does within
+        # hours: nearly every query the router forwards) is too common to reach further back with:
+        # go on with the next longest ("opnsense.lan nod" searches "nod").
+        # self.common remembers them past the records, which go when the list's oldest entry changes
+        # (only the term whose search filled it: a copy's earlier terms were searched in other records)
+        self.common |= {r["used"][-1] for r in self.valid_records() if self.full(r)}
+        full = self.common
+        return next((t for t in sorted((t for t, w in terms(self.typed) if w), key=len, reverse=True)
+                     if t not in full), "")
+
+    @staticmethod
+    def full(r):
+        """A record that holds KEEP rows and still had older ones: its term matches too much."""
+        return len(r["rows"]) >= KEEP and not r["done"]
+
+    def valid_records(self):
+        """Records in self.deep that fit the typed filter; see deep_record()."""
+        if not self.all:
+            return []
+        anchor = key(self.all[-1])
+        self.deep = [r for r in self.deep if r["anchor"] == anchor]  # the list changed under the others
+        wanted = [t for t, w in terms(self.typed) if w]
+        return [r for r in self.deep if all(any(u in w for w in wanted) for u in r["used"])]
 
     def deep_record(self):
         """The best record in self.deep for the typed filter, or None.
@@ -1022,14 +1046,9 @@ class LogView:
         row must contain that term, and the record holds all rows containing it over the time
         it covers, so none are missing. "fi" -> "fid" -> back to "fi" finds the "fi" record
         again; "net" -> "net facebook" keeps the "net" rows. Of the valid ones, a record that
-        reached the server's oldest match wins, then the one reaching furthest back."""
-        if self.search or not self.all:
-            return None
-        anchor = key(self.all[-1])
-        self.deep = [r for r in self.deep if r["anchor"] == anchor]  # the list changed under the others
-        wanted = [t for t, w in terms(self.typed) if w]
-        ok = [r for r in self.deep if all(any(u in w for w in wanted) for u in r["used"])]
-        return min(ok, key=lambda r: (not r["done"], r["cursor"]), default=None)
+        reached the server's oldest match wins, then one that isn't full (see full()), then the
+        one reaching furthest back."""
+        return min(self.valid_records(), key=lambda r: (not r["done"], self.full(r), r["cursor"]), default=None)
 
     def deep_rows(self):
         r = self.deep_record()
@@ -1038,11 +1057,13 @@ class LogView:
     def want_deep(self):
         """Server-searched older entries are wanted while the end of the list is on screen,
         TYPE_PAUSE after typing, until the server has none older or KEEP of them are held."""
-        if not self.deep_term() or time.monotonic() < self.typed_at + TYPE_PAUSE:
+        term = self.deep_term()
+        if not term or time.monotonic() < self.typed_at + TYPE_PAUSE:
             return False
         r = self.deep_record()  # done for "face" means done for "faceb" too
+        # a full record stops its own term; deep_term() then names another one to start over with
         return self.end_in_view() and self.search not in self.bottom and \
-            not (r and (r["done"] or len(r["rows"]) >= KEEP))
+            not (r and (r["done"] or (self.full(r) and term in r["used"])))
 
     def due(self):
         return self.asked or bool(self.more.get(self.search)) or self.want_older() or self.want_deep() or \
@@ -1085,8 +1106,13 @@ class LogView:
                 if not base or term not in base["used"]:
                     # a new record, or a copy going on with the longer term: the record it came
                     # from stays as it is, for when that term is typed again (Backspace)
-                    base = ({"used": base["used"] + [term], "anchor": base["anchor"], "rows": base["rows"],
-                             "cursor": base["cursor"], "done": False} if base else
+                    # (a full record isn't continued: its rows would leave no room, so start over).
+                    # A copy keeps only the rows with the new term, the only ones this filter shows,
+                    # so "no" -> "nod" doesn't start out nearly full with "no" rows.
+                    keep = [e for e in base["rows"] if matches([(term, True)], qname(e),
+                            client_name(e).lower(), e.get("client", ""))] if base else []
+                    base = ({"used": base["used"] + [term], "anchor": base["anchor"], "rows": keep,
+                             "cursor": base["cursor"], "done": False} if base and not self.full(base) else
                             {"used": [term], "anchor": key(self.all[-1]), "rows": [],
                              "cursor": self.all[-1].get("time", ""), "done": False})
                     self.deep = [r for r in self.deep if r is not base][-(DEEP_KEEP - 1):] + [base]
