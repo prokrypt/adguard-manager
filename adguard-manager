@@ -946,7 +946,9 @@ class LogView:
         with a cursor (a quiet client: the server scanned only part of the log) ends the first
         load; want_older() goes on from the cursor while the list's end is on screen."""
         self.cache[self.search] = page
-        self.more[self.search] = older if len(page) == FIRST_PAGES[0] and older else None
+        # an empty page with a cursor (quiet client, partial scan) goes on as "more" pages: there is
+        # no oldest entry yet for want_older() to continue from
+        self.more[self.search] = older if (len(page) == FIRST_PAGES[0] or not page) and older else None
         self.note_cursor(older)
         if not older:
             self.bottom.add(self.search)
@@ -957,7 +959,7 @@ class LogView:
         rows = self.all + page
         self.cache[self.search] = rows
         # full pages: whatever comes back is kept, even past LOG_LIMIT
-        done = len(page) < FIRST_PAGES[-1] or not older or len(rows) >= LOG_LIMIT
+        done = bool(rows) and len(page) < FIRST_PAGES[-1] or not older or len(rows) >= LOG_LIMIT
         self.more[self.search] = None if done else older
         self.note_cursor(older)
         if not older:
