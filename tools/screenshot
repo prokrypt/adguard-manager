@@ -134,6 +134,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
     rules = list(RULES)
     slow = 0  # --slow: seconds before each answer
     requests = []  # query log requests the app made, for --requests
+    scan = 2000  # entries a search scans per request (AdGuard's own limit is larger; this shows the paging)
 
     def log_message(self, *a):
         pass
@@ -159,6 +160,14 @@ class Fake(http.server.BaseHTTPRequestHandler):
                     (e["client"], e["question"]["name"], (e.get("client_info") or {}).get("name", "")))]
             if q.get("older_than"):
                 rows = [e for e in rows if e["time"] < q["older_than"]]
+            # like AdGuard: a search scans at most Fake.scan entries per request, so a rare term gets
+            # a short (or empty) page plus a cursor; the cursor is empty only at the log's start
+            scanned = [e for e in self.log if not q.get("older_than") or e["time"] < q["older_than"]]
+            if s and len(scanned) > Fake.scan:
+                edge = scanned[Fake.scan - 1]["time"]
+                rows = [e for e in rows if e["time"] >= edge][:int(q.get("limit", 500))]
+                self.send({"data": rows, "oldest": rows[-1]["time"] if len(rows) == int(q.get("limit", 500)) else edge})
+                return
             rows = rows[:int(q.get("limit", 500))]
             self.send({"data": rows, "oldest": rows[-1]["time"] if rows else ""})
         elif u.path == "/control/filtering/status":

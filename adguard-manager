@@ -41,6 +41,7 @@ AUTO = (5, 10, 30, 0)    # F8 cycles the auto-refresh interval in seconds (0 = o
 PAGES = (20, 100, 500)  # refresh page sizes: small first, bigger only for a long gap
 KEEP = 5000          # entries kept in memory per view
 OLDER = 500          # page size for entries older than the first load, fetched while the list's end is on screen
+DEEP_KEEP = 20       # server-searched records kept for the typed filter (see LogView.deep_record)
 TYPE_PAUSE = 0.4     # seconds after the last typed key before the server is asked for older matches
 CLIENT_MAX = 24      # widest the client column gets; longer names end in "..."
 PAD = 4              # rows kept visible above and below the selection while scrolling
@@ -734,7 +735,8 @@ def row_buttons(entry, w):
 
 
 def name_room(entry, w, cw):
-    """Cells the selected row's domain may use before its buttons (23: the columns around the client)."""
+    """Cells the selected row's domain may use before its buttons (23: the columns around the client;
+    callers add the date's width to cw while the time column shows it)."""
     return max(4, row_buttons(entry, w)[-1][0] - 1 - cw - 23)
 
 
@@ -764,7 +766,7 @@ def fetch_new(api, search, known):
             if key(e) in have:
                 return new, True
             new.append(e)
-        if not page or not older:
+        if not older:  # a short or empty page with a cursor only means this request scanned no further
             return new, True
     return new, False
 
@@ -776,6 +778,7 @@ class LogView:
         # (ip, label) while filtering by client; remembered in conf, saved on exit
         self.client = tuple(conf["client"]) if conf.get("client") else None
         self.cw, self.cw_at, self.cw_client = 6, 0, None  # client column width, see draw()
+        self.tw = 8         # time column width: 14 with the date, while a row on screen is from another day
         self.part = None    # (entry, domain) after a click on the selected row's domain (or Right); F4/F6 use it
         self.on_client = None  # entry whose client is picked (click or Left); Enter filters by it
         self.typed = ""     # type-to-filter text: matches domain, client name or IP
@@ -788,11 +791,16 @@ class LogView:
         self.lists = {}     # filter list id -> name, for the details pane
         self.more = {}      # search string -> older_than cursor while the first load continues
         self.bottom = set() # searches whose oldest entry is the server's oldest: no older fetches
+        # search string -> (key of the list's oldest entry, the server's cursor after it): AdGuard
+        # scans only part of the log per search request, so the next page starts there, not at
+        # the oldest entry; see older_cursor()
+        self.older_at = {}
         self.older_after = 0.0  # monotonic time before which no older fetch starts (back-off after an error)
         self.typed_at = 0.0  # monotonic time of the last typed key, for TYPE_PAUSE
-        # [terms searched, key of the loaded list's oldest entry, entries, done]: server-searched
-        # entries older than the loaded list, for the typed filter; see deep_term(), deep_record()
-        self.deep = None
+        # server-searched entries older than the loaded list, for the typed filter, one record
+        # per set of terms searched: {"used": [terms], "anchor": key of the list's oldest entry,
+        # "rows", "cursor": older_than for the next page, "done"}; see deep_record()
+        self.deep = []
         self.auto = AUTO[0]
         self.last = 0.0     # time of the last refresh
         self.cache = {}     # search string -> entries, so switching views only fetches the gap
@@ -899,8 +907,10 @@ class LogView:
         # The server's search also matches domains, so apply() narrows it to the client.
         rows = new + self.all if complete else new
         cut = KEEP
-        if complete and self.deep_rows():
-            cut = len(rows)  # the searched entries continue from the list's oldest one: keep it
+        if complete and self.deep_record():
+            # the searched entries continue from the list's oldest one: keep it, even while the
+            # search found nothing yet (a rare term scans hours of log per request)
+            cut = len(rows)
         elif complete and self.rows:
             # Never cut what is on screen or above it: scrolled down in a busy log, every refresh
             # would drop the rows being read. The list may grow past KEEP meanwhile; the first
@@ -920,11 +930,25 @@ class LogView:
         else:
             self.msg = f"{len(new)} new; " + self.msg
 
+    def note_cursor(self, older):
+        """Remember where the server's last page of this view ended (see self.older_at)."""
+        if older and self.all:
+            self.older_at[self.search] = (key(self.all[-1]), older)
+
+    def older_cursor(self):
+        """older_than for the view's next older page: the server's cursor while it still follows
+        the list's oldest entry, else that entry's time."""
+        at = self.older_at.get(self.search)
+        return at[1] if at and at[0] == key(self.all[-1]) else self.all[-1].get("time", "")
+
     def got_first(self, page, older):
-        """First page only: enough to fill the screen. got_more() adds the rest."""
+        """First page only: enough to fill the screen. got_more() adds the rest. A short page
+        with a cursor (a quiet client: the server scanned only part of the log) ends the first
+        load; want_older() goes on from the cursor while the list's end is on screen."""
         self.cache[self.search] = page
         self.more[self.search] = older if len(page) == FIRST_PAGES[0] and older else None
-        if not self.more[self.search]:
+        self.note_cursor(older)
+        if not older:
             self.bottom.add(self.search)
         self.apply()
 
@@ -935,28 +959,34 @@ class LogView:
         # full pages: whatever comes back is kept, even past LOG_LIMIT
         done = len(page) < FIRST_PAGES[-1] or not older or len(rows) >= LOG_LIMIT
         self.more[self.search] = None if done else older
-        if len(page) < FIRST_PAGES[-1] or not older:
-            self.bottom.add(self.search)  # stopped by the server, not by LOG_LIMIT
+        self.note_cursor(older)
+        if not older:
+            self.bottom.add(self.search)  # the server's oldest entry, not LOG_LIMIT or a short scan
         self.apply(self.current())
         if not done:
             self.msg = f"loading {len(rows)}/{LOG_LIMIT}… " + self.msg
 
     def got_older(self, page, older):
         """A page past the first load, asked for by want_older()."""
-        if len(page) < OLDER or not older:
+        if not older:
             self.bottom.add(self.search)
         self.cache[self.search] = self.all + page  # not cut to KEEP: that would drop what was just fetched
+        self.note_cursor(older)
         self.apply(self.current())
-        self.msg = (f"{len(page)} older; " if page else "no older entries; ") + self.msg
+        back = f" (back to {older[5:16].replace('T', ' ')})" if older else ""
+        self.msg = (f"{len(page)} older{back}; " if older or page else "no older entries; ") + self.msg
 
-    def got_deep(self, page, older):
-        """A page of server-searched entries, asked for by want_deep()."""
-        d = self.deep
-        d[2] = d[2] + page
-        d[3] = len(page) < OLDER or not older
+    def got_deep(self, rec, page, older):
+        """A page of server-searched entries for the record rec, asked for by want_deep()."""
+        # AdGuard scans only part of the log per request: a short or even empty page comes with
+        # a cursor to go on from, and only an empty cursor means the log's start was reached.
+        rec["rows"] = rec["rows"] + page
+        rec["cursor"] = older or rec["cursor"]
+        rec["done"] = not older
         self.apply(self.current())
-        t = d[0][-1]
-        self.msg = (f"{len(page)} older with {t}; " if page else f"no older with {t}; ") + self.msg
+        t = rec["used"][-1]
+        back = f" (back to {older[5:16].replace('T', ' ')})" if older else ""
+        self.msg = (f"{len(page)} older with {t}{back}; " if older or page else f"no older with {t}; ") + self.msg
 
     def end_in_view(self):
         """The end of the list is on screen: scrolled to the bottom, or a filter (typed, client,
@@ -983,30 +1013,34 @@ class LogView:
         return max((t for t, wanted in terms(self.typed) if wanted), key=len, default="")
 
     def deep_record(self):
-        """self.deep if it still continues the loaded list and every term it was searched with
-        is part of a wanted typed term. Each shown row must contain that term, and the rows it
-        fetched hold all rows containing it over the time they cover, so none are missing:
-        "net" -> "net face" -> "net facebook" keeps them and fetching goes on with the longest
-        term. Backspacing a term away (or typing an unrelated one alone) starts over."""
-        d = self.deep
+        """The best record in self.deep for the typed filter, or None.
+
+        A record is valid while it continues the loaded list (its anchor is the list's oldest
+        entry) and every term it was searched with is part of a wanted typed term: each shown
+        row must contain that term, and the record holds all rows containing it over the time
+        it covers, so none are missing. "fi" -> "fid" -> back to "fi" finds the "fi" record
+        again; "net" -> "net facebook" keeps the "net" rows. Of the valid ones, a record that
+        reached the server's oldest match wins, then the one reaching furthest back."""
+        if self.search or not self.all:
+            return None
+        anchor = key(self.all[-1])
+        self.deep = [r for r in self.deep if r["anchor"] == anchor]  # the list changed under the others
         wanted = [t for t, w in terms(self.typed) if w]
-        if d and self.all and d[1] == key(self.all[-1]) and not self.search and \
-                all(any(u in w for w in wanted) for u in d[0]):
-            return d
-        return None
+        ok = [r for r in self.deep if all(any(u in w for w in wanted) for u in r["used"])]
+        return min(ok, key=lambda r: (not r["done"], r["cursor"]), default=None)
 
     def deep_rows(self):
-        d = self.deep_record()
-        return d[2] if d else []
+        r = self.deep_record()
+        return r["rows"] if r else []
 
     def want_deep(self):
         """Server-searched older entries are wanted while the end of the list is on screen,
         TYPE_PAUSE after typing, until the server has none older or KEEP of them are held."""
         if not self.deep_term() or time.monotonic() < self.typed_at + TYPE_PAUSE:
             return False
-        d = self.deep_record()  # done for "face" means done for "faceb" too
+        r = self.deep_record()  # done for "face" means done for "faceb" too
         return self.end_in_view() and self.search not in self.bottom and \
-            not (d and (d[3] or len(d[2]) >= KEEP))
+            not (r and (r["done"] or len(r["rows"]) >= KEEP))
 
     def due(self):
         return self.asked or bool(self.more.get(self.search)) or self.want_older() or self.want_deep() or \
@@ -1043,14 +1077,18 @@ class LogView:
             if self.more.get(search) and not self.asked:
                 kind, fn, args = "more", self.api.querylog, (FIRST_PAGES[-1], search, self.more[search])
             elif self.want_older() and not (self.asked or auto_due):
-                kind, fn, args = "older", self.api.querylog, (OLDER, search, self.all[-1].get("time", ""))
+                kind, fn, args = "older", self.api.querylog, (OLDER, search, self.older_cursor())
             elif self.want_deep() and not (self.asked or auto_due):
                 base, term = self.deep_record(), self.deep_term()
-                if not base:
-                    base = self.deep = [[], key(self.all[-1]), [], False]
-                if term not in base[0]:
-                    base[0].append(term)
-                kind, fn, args = "deep", self.api.querylog, (OLDER, term, (base[2] or self.all)[-1].get("time", ""))
+                if not base or term not in base["used"]:
+                    # a new record, or a copy going on with the longer term: the record it came
+                    # from stays as it is, for when that term is typed again (Backspace)
+                    base = ({"used": base["used"] + [term], "anchor": base["anchor"], "rows": base["rows"],
+                             "cursor": base["cursor"], "done": False} if base else
+                            {"used": [term], "anchor": key(self.all[-1]), "rows": [],
+                             "cursor": self.all[-1].get("time", ""), "done": False})
+                    self.deep = [r for r in self.deep if r is not base][-(DEEP_KEEP - 1):] + [base]
+                kind, fn, args = "deep", self.api.querylog, (OLDER, term, base["cursor"])
             else:  # new entries first, older pages after
                 self.last = time.monotonic()
                 kind, fn, args = (("new", fetch_new, (self.api, search, self.all)) if self.all else
@@ -1061,8 +1099,9 @@ class LogView:
         if not fut.done():
             return
         self.job = None
-        if kind == "deep" and self.deep_record() is not base:
-            return  # the typed term changed, or the list's oldest entry did; fetch again later
+        if kind == "deep" and (not self.all or base["anchor"] != key(self.all[-1]) or
+                               not any(r is base for r in self.deep)):
+            return  # the list's oldest entry changed (or the record was dropped); fetch again later
         if kind != "deep" and (search != self.search or self.cache.get(search) is not base):
             return  # a client switch or new rows replaced the list meanwhile; fetch again later
         manual = self.asked and kind not in ("more", "older", "deep")
@@ -1083,7 +1122,7 @@ class LogView:
         elif kind == "older":
             self.got_older(*got)
         elif kind == "deep":
-            self.got_deep(*got)
+            self.got_deep(base, *got)
         elif kind == "first":
             self.got_first(*got)
         else:
@@ -1133,8 +1172,13 @@ class LogView:
             self.cw, self.cw_client = want, self.client
         elif self.top != top and now - self.cw_at >= 1:
             self.cw, self.cw_at = self.cw - 1, now
+        # Time column: hh:mm:ss, with the date in front (MM-DD) while any row on screen is from
+        # an earlier day. ox: how far that shifts the columns after it.
+        today = time.strftime("%Y-%m-%d")
+        tw = self.tw = 14 if any(e.get("time", "")[:10] != today for e in self.rows[self.top: self.top + body]) else 8
+        ox = tw - 8
         cw = self.cw
-        head = f"{'Time':8} {'Client':{cw}} {'Type':5} {'Status':6} Domain"
+        head = f"{'Time':{tw}} {'Client':{cw}} {'Type':5} {'Status':6} Domain"
         tags = (f"  client: {self.client[1]}" if self.client else "") + \
                (f"  filter: {self.typed}" if self.typed else "")
         if tags:
@@ -1145,18 +1189,20 @@ class LogView:
             label, color = verdict(e)
             name = q.get('name', '')
             if self.top + i == self.sel:
-                name = clip(name, name_room(e, w, cw))  # keep the domain out from under the buttons
-            line = (f"{e.get('time', '')[11:19]:8} {clip(client_name(e), cw):{cw}} "
+                name = clip(name, name_room(e, w, cw + ox))  # keep the domain out from under the buttons
+            t = e.get("time", "")
+            t = f"{t[5:10]} {t[11:19]}" if tw > 8 and t[:10] != today else t[11:19]
+            line = (f"{t:>{tw}} {clip(client_name(e), cw):{cw}} "
                     f"{q.get('type', '')[:5]:5} {label:6} {name}")
             attr = curses.color_pair(4) | curses.A_DIM if self.ignored(e) else curses.color_pair(color)
             if self.top + i == self.sel:
                 attr |= curses.A_REVERSE
             addstr(scr, 1 + i, 0, line.ljust(w), attr)
             if self.on_client and self.top + i == self.sel:
-                addstr(scr, 1 + i, 9, clip(client_name(e), cw), attr | curses.A_BOLD)
+                addstr(scr, 1 + i, tw + 1, clip(client_name(e), cw), attr | curses.A_BOLD)
             if self.part and self.top + i == self.sel:
                 d, n = self.part[1], len(qname(e))
-                addstr(scr, 1 + i, cw + 23 + n - len(d), d[:max(0, name_shown(e, w, cw) - n + len(d))],
+                addstr(scr, 1 + i, cw + ox + 23 + n - len(d), d[:max(0, name_shown(e, w, cw + ox) - n + len(d))],
                        attr | curses.A_BOLD)
             if self.top + i == self.sel:
                 for bx, label, _ in row_buttons(e, w):
@@ -1459,9 +1505,10 @@ class LogView:
                         w = self.scr.getmaxyx()[1]
                         k = next((bk for bx, label, bk in row_buttons(cur, w)
                                   if bx <= x < bx + len(label)), k)
-                        di = x - self.cw - 23  # 23: the columns around the client
-                        d = suffix_at(qname(cur), di) if di < name_shown(cur, w, self.cw) else None
-                        if k is None and 9 <= x < 9 + self.cw:  # client: filter by it, like Left Enter
+                        ox = self.tw - 8  # the date in the time column shifts the rest
+                        di = x - self.cw - ox - 23  # 23: the columns around the client
+                        d = suffix_at(qname(cur), di) if di < name_shown(cur, w, self.cw + ox) else None
+                        if k is None and self.tw + 1 <= x < self.tw + 1 + self.cw:  # client: filter by it, like Left Enter
                             self.part, self.on_client, k = None, cur, "\n"
                         elif k is None and d and self.part and self.part[0] is cur and self.part[1] == d:
                             k = "\n"  # a second click on the bold part: its block/ignore menu, like Enter
