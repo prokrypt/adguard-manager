@@ -142,6 +142,7 @@ def load_conf():
 
 def save_conf(conf):
     # One write, created 600 so the cookie is never readable by others.
+    os.makedirs(CONF_DIR, exist_ok=True)
     fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -751,14 +752,19 @@ def key(entry):
     return entry.get("time"), entry.get("client"), q.get("name"), q.get("type")
 
 
-def fetch_new(api, search, known):
+def fetch_new(api, search, known, manual=True):
     """Entries newer than the list we already have, fetching as little as possible.
 
     The API can only page backwards from the newest entry, so ask for a small
     page and stop at the first entry we already hold; longer gaps take bigger pages.
+    A search scans only part of the log per request, so a short or empty page with a
+    cursor is not the end: the scan goes on until it passes our newest entry's time.
+    An auto refresh (manual=False) stops at the first empty page instead: a client
+    quiet for days would otherwise cost a dozen long scans every few seconds.
     Returns (new entries, complete); complete=False means the gap was too long
     and the result should replace the list."""
     have = {key(e) for e in known[:50]}
+    newest = known[0].get("time", "") if known else ""
     new, older = [], ""
     for limit in PAGES + (PAGES[-1],) * (KEEP // PAGES[-1]):
         page, older = api.querylog(limit, search, older)
@@ -766,9 +772,9 @@ def fetch_new(api, search, known):
             if key(e) in have:
                 return new, True
             new.append(e)
-        if not older:  # a short or empty page with a cursor only means this request scanned no further
+        if not older or older <= newest or (not page and not new and not manual):
             return new, True
-    return new, False
+    return new, len(new) < KEEP  # few after a long scan: nothing known was reached, but no gap to fill
 
 
 class LogView:
@@ -1076,7 +1082,7 @@ class LogView:
             search = self.search
             base = self.cache.get(search)
             auto_due = bool(self.auto) and time.monotonic() >= self.last + self.auto
-            if self.more.get(search) and not self.asked:
+            if self.more.get(search) and (not self.asked or not self.all):  # no rows yet: a new first page would be the same empty one
                 kind, fn, args = "more", self.api.querylog, (FIRST_PAGES[-1], search, self.more[search])
             elif self.want_older() and not (self.asked or auto_due):
                 kind, fn, args = "older", self.api.querylog, (OLDER, search, self.older_cursor())
@@ -1093,7 +1099,7 @@ class LogView:
                 kind, fn, args = "deep", self.api.querylog, (OLDER, term, base["cursor"])
             else:  # new entries first, older pages after
                 self.last = time.monotonic()
-                kind, fn, args = (("new", fetch_new, (self.api, search, self.all)) if self.all else
+                kind, fn, args = (("new", fetch_new, (self.api, search, self.all, self.asked)) if self.all else
                                   ("first", self.api.querylog, (FIRST_PAGES[0], search)))
             self.job = (kind, search, base, in_thread(fn, *args), time.monotonic())
             return
@@ -1461,14 +1467,15 @@ class LogView:
         """Reverse the rule edits F6 made on this row and show its original status again."""
         rules = self.api.user_rules()
         undone = []
-        for op, rule, i in reversed(cur.pop("f6")):
+        for op, rule, i in reversed(cur["f6"]):
             if op == "add":
                 rules = [r for r in rules if r.strip() != rule]
                 undone.append("removed " + rule)
             elif rule.strip() not in (r.strip() for r in rules):
                 rules.insert(min(i, len(rules)), rule)  # back where it was
                 undone.append("restored " + rule)
-        self.api.set_user_rules(rules)
+        self.api.set_user_rules(rules)  # only now is the undo spent: a failed request keeps F6 undoable
+        del cur["f6"]
         for key in ("reason", "rules", "service_name"):
             cur[key] = cur.pop("was_" + key)
         self.msg = "Undone: " + "; ".join(undone)
