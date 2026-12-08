@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdGuard manager</title>
+<style>
+:root { color-scheme: dark; --bg: #15171c; --panel: #1f232b; --line: #353b47; --fg: #d8dbe0; --dim: #8b92a0;
+        --red: #f07070; --green: #6cc777; --cyan: #4cc9d4; --sel: #2c3649; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+[hidden] { display: none !important; }
+button, input, select, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
+                                  border-radius: 4px; padding: .35em .6em; }
+button { background: var(--panel); cursor: pointer; }
+button:hover { border-color: var(--dim); }
+h1, h2 { font-size: 1rem; margin: 0; }
+.err { color: var(--red); }
+.dim { color: var(--dim); }
+.b { font-weight: bold; }
+.block { color: var(--red); }
+.allow { color: var(--green); }
+.rewr { color: var(--cyan); }
+
+#login { display: flex; flex-direction: column; gap: .6rem; width: min(22rem, 92vw); margin: 18vh auto 0; }
+#app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; padding: .4rem .5rem;
+         background: var(--panel); border-bottom: 1px solid var(--line); }
+#filter { flex: 1 1 14rem; min-width: 0; }
+#client { max-width: 15rem; }
+
+/* overflow-anchor off: redraw() keeps the rows being read in place itself */
+#list { flex: 1; overflow-y: auto; overflow-anchor: none; --tw: 8ch; font: 13px/1.65 ui-monospace, Menlo, Consolas, monospace; }
+.row { display: grid; grid-template: "t c v d" / var(--tw) 18ch 5ch 1fr; gap: 0 1ch; padding: 0 .5rem; cursor: default; }
+.row > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t { grid-area: t; opacity: .75; }
+.c { grid-area: c; }
+.v { grid-area: v; font-weight: bold; }
+.d { grid-area: d; }
+.row.ign { color: #69707d; }
+.row.sel { background: var(--sel); }
+.row.sel .c { text-decoration: underline; cursor: pointer; }
+.empty { padding: 1rem; margin: 0; color: var(--dim); }
+
+#details { max-height: 45vh; overflow-y: auto; padding: .4rem .5rem; background: var(--panel); border-top: 1px solid var(--line); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: .1rem .8rem; margin: .4rem 0 0; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+dt { color: var(--dim); text-align: right; }
+dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+footer { display: flex; flex-wrap: wrap; gap: 0 1rem; padding: .2rem .5rem; border-top: 1px solid var(--line);
+         color: var(--dim); font-size: 12px; }
+#msg { margin-left: auto; overflow-wrap: anywhere; }
+/* shows only when a request takes a while, so quick refreshes don't flicker */
+#busy { opacity: 0; }
+#busy.on { opacity: 1; transition: opacity 0s .4s; }
+
+dialog { padding: 0; max-width: 94vw; max-height: 90vh; background: var(--panel); color: var(--fg);
+         border: 1px solid var(--line); border-radius: 6px; }
+dialog::backdrop { background: #000a; }
+dialog > div { display: flex; flex-direction: column; gap: .4rem; padding: .8rem; }
+.menu button { text-align: left; overflow-wrap: anywhere; }
+#rules > div { width: min(44rem, 90vw); height: 80vh; }
+#rulesText { flex: 1; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+#rulesMsg { margin-right: auto; }
+
+@media (max-width: 640px) {
+  input, select, textarea { font-size: 16px; }  /* smaller text makes iOS zoom the page on focus */
+  #filter { flex-basis: 100%; }
+  .row { grid-template: "d d v" "t c c" / var(--tw) 1fr auto; padding: .3rem .5rem; border-bottom: 1px solid var(--line); line-height: 1.4; }
+  .t, .c { font-size: 12px; opacity: .75; }
+}
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>AdGuard Home login</h1>
+  <input id="name" placeholder="Username" aria-label="Username" autocomplete="username" autocapitalize="off" required>
+  <input id="password" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+  <button>Log in</button>
+  <div id="loginErr" class="err" role="alert"></div>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <input id="filter" type="search" placeholder="Filter: domain, client, IP (ads tv -dns)" aria-label="Filter"
+           autocomplete="off" autocapitalize="off" spellcheck="false">
+    <select id="client" aria-label="Client"></select>
+    <label><input id="showIgn" type="checkbox"> Show ignored</label>
+    <button id="ignBtn">Ignored…</button>
+    <select id="auto" aria-label="Auto refresh"></select>
+    <button id="refresh">Refresh</button>
+    <button id="rulesBtn">Rules</button>
+    <button id="logout">Log out</button>
+  </header>
+  <main id="list" aria-label="Query log"></main>
+  <section id="details" hidden></section>
+  <footer><span id="count"></span><span id="busy">Loading…</span><span id="msg" role="status"></span></footer>
+</div>
+
+<dialog id="rules"><div>
+  <h2>Custom filtering rules (one per line)</h2>
+  <textarea id="rulesText" wrap="off" spellcheck="false" autocapitalize="off" aria-label="Custom filtering rules"></textarea>
+  <div class="bar"><span id="rulesMsg"></span><button id="rulesSave">Save</button><button id="rulesClose">Close</button></div>
+</div></dialog>
+
+<script>
+'use strict';
+const FIRST = 100;           // first load
+const OLDER = 500;           // page size for older entries, fetched while the end of the list is in view
+const PAGES = [20, 100, 500];  // refresh page sizes: small first, bigger only for a long gap
+const KEEP = 5000;           // entries kept in the list (and per server search)
+const AUTO = [5, 10, 30, 0]; // auto refresh choices in seconds (0 = off)
+const TYPE_PAUSE = 400;      // ms after the last typed key before the server is asked for older matches
+const CHUNK = 300;           // rows put in the page at a time
+const TIMEOUT = 15000;
+const DEEP_KEEP = 20;        // server searches kept
+
+const $ = id => document.getElementById(id);
+const list = $('list');
+
+function el(tag, props, ...kids) {  // kids are nodes or text, never markup
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
+}
+function load(k, d) { try { return JSON.parse(localStorage.getItem('agm.' + k)) ?? d; } catch { return d; } }
+function save(k, v) { try { localStorage.setItem('agm.' + k, JSON.stringify(v)); } catch {} }
+function say(text, bad) { $('msg').textContent = text; $('msg').className = bad ? 'err' : ''; }
+
+let authed = false;
+let all = [], loaded = false;       // the unfiltered log, newest first
+let tail = {cur: '', end: false};   // the server's older_than cursor after all's oldest entry; end: it was empty
+// search term -> {rows, cur, done}: server-searched entries older than `all`, kept apart so `all` never gets holes.
+// Cleared whenever all's oldest entry changes, as the records continue from it.
+const deep = new Map();
+let rows = [], greyed = new Set(), hidden = 0, shown = CHUNK, sel = null;
+let typed = '', typedAt = 0, showIgn = false;
+let client = load('client', null);  // {ip, label} while showing one client
+let ignore = load('ignore', []);
+let lists = new Map();              // filter list id -> name
+let names = new Map();              // client ip -> [label, queries loaded]
+let auto = AUTO[0], last = 0, asked = false, hold = 0, busy = false, timer = 0, acting = false, pending = 0;
+let savedRules = [];
+
+// ---------- server ----------
+
+class AuthError extends Error {}
+
+async function api(path, body) {
+  $('busy').classList.toggle('on', ++pending > 0);
+  try {
+    const r = await fetch('/control/' + path, {
+      credentials: 'same-origin', signal: AbortSignal.timeout(TIMEOUT),
+      ...(body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})});
+    const text = (await r.text()).trim(), denied = r.status === 401 || r.status === 403;
+    if (denied && path !== 'login') {
+      showLogin(authed ? 'Session expired, please log in again.' : '');
+      throw new AuthError();
+    }
+    const plain = text && text[0] !== '<' ? text.slice(0, 200) : r.statusText;
+    if (r.status === 429) throw new Error('Too many failed logins, ' + plain.replace(/^auth: /, ''));
+    if (!r.ok) throw new Error(denied ? plain : `HTTP ${r.status}: ${plain}`);
+    try { return JSON.parse(text); } catch { return null; }
+  } catch (err) {
+    if (err.name === 'TimeoutError') throw new Error(`No answer after ${TIMEOUT / 1000}s`);
+    if (err instanceof TypeError) throw new Error('Network error: ' + err.message);  // what fetch throws when the server can't be reached
+    throw err;
+  } finally {
+    $('busy').classList.toggle('on', --pending > 0);
+  }
+}
+
+async function querylog(limit, search, older) {
+  const q = new URLSearchParams({limit});
+  if (search) q.set('search', search);
+  if (older) q.set('older_than', older);
+  const got = await api('querylog?' + q) || {};
+  return [got.data || [], got.oldest || ''];
+}
+const userRules = async () => (await api('filtering/status'))?.user_rules || [];
+const setRules = rules => api('filtering/set_rules', {rules});
+const checkHost = async name => await api('filtering/check_host?' + new URLSearchParams({name})) || {};
+
+// ---------- log helpers (same rules as the curses tool) ----------
+
+function verdict(e) {
+  const r = e.reason || '';
+  return r.startsWith('Rewrite') ? ['REWR', 'rewr']
+    : r.startsWith('NotFilteredWhite') || r.startsWith('NotFilteredAllow') ? ['ALLOW', 'allow']
+    : r.startsWith('Filtered') ? ['BLOCK', 'block'] : ['', ''];
+}
+const clientName = e => e.client_info?.name || e.client || '';
+const qname = e => (e.question?.name || '').toLowerCase().replace(/\.+$/, '');
+const key = e => [e.time, e.client, e.question?.name, e.question?.type].join('|');
+const covers = (domain, name) => name === domain || name.endsWith('.' + domain);
+const uniq = a => [...new Set(a)];
+const back = cur => cur ? ` (back to ${cur.slice(5, 16).replace('T', ' ')})` : '';
+
+function levels(name) {  // ads.x.example.com -> [ads.x.example.com, x.example.com, example.com]
+  const p = name.split('.');
+  return Array.from({length: Math.max(1, p.length - 1)}, (_, i) => p.slice(i).join('.'));
+}
+function terms(text) {  // "ads -tv" -> [["ads", true], ["tv", false]]; a bare "-" is a half-typed term
+  return text.toLowerCase().split(/\s+/).map(t => t[0] === '-' ? [t.slice(1), false] : [t, true]).filter(t => t[0]);
+}
+const matches = (tms, ...fields) => tms.every(([t, wanted]) => fields.some(f => f.includes(t)) === wanted);
+
+function isIgnored(e, ign = new Set(ignore)) {
+  const p = qname(e).split('.');
+  return ign.size > 0 && p.some((_, i) => ign.has(p.slice(i).join('.')));
+}
+
+// The term the server searches for older entries: the longest wanted typed term (its search is one
+// substring, no AND), else the client's IP. Both match more than the filter does; apply() narrows it.
+function deepTerm() {
+  const t = terms(typed).filter(t => t[1]).map(t => t[0]).sort((a, b) => b.length - a.length)[0];
+  return t || (client ? client.ip : '');
+}
+
+// ---------- fetching: one query log request at a time, started by tick() ----------
+
+// Entries newer than `all`: page back from the newest and stop at the first one already held.
+// Returns [new entries, complete]; not complete means the gap was too long and they replace the list.
+async function fetchNew() {
+  const have = new Set(all.slice(0, 50).map(key)), newest = all[0]?.time || '';
+  const fresh = [];
+  let older = '';
+  for (const limit of [...PAGES, ...Array(KEEP / OLDER).fill(OLDER)]) {
+    const [page, cur] = await querylog(limit, '', older);
+    for (const e of page) {
+      if (have.has(key(e))) return [fresh, true];
+      fresh.push(e);
+    }
+    older = cur;
+    if (!older || older <= newest) return [fresh, true];
+  }
+  return [fresh, fresh.length < KEEP];
+}
+
+async function loadFirst() {
+  asked = false;
+  const [page, older] = await querylog(FIRST);
+  all = page;
+  tail = {cur: older, end: !older};
+  loaded = true;
+  last = Date.now();
+  redraw();
+}
+
+async function loadNew() {
+  const manual = asked;
+  asked = false;
+  last = Date.now();
+  const [fresh, complete] = await fetchNew();
+  last = Date.now();
+  all = complete ? fresh.concat(all) : fresh;
+  // old entries go only while the top of the plain list is in view: never the rows being read, or searched from
+  const cut = all.length > KEEP && !list.scrollTop && !deepTerm();
+  if (cut) all.length = KEEP;
+  if (cut || !complete) {
+    tail = {cur: all[all.length - 1].time || '', end: false};
+    deep.clear();
+  }
+  if (fresh.length || cut) redraw(true);  // a quiet refresh leaves the page alone (a text selection too)
+  if (fresh.length || manual) say(`${fresh.length} new`);
+}
+
+// A short or empty page is not the end (AdGuard scans only part of the log per request): only an empty cursor is.
+async function loadOlder() {
+  const [page, older] = await querylog(OLDER, '', tail.cur);
+  all = all.concat(page);
+  tail = {cur: older || tail.cur, end: !older};
+  deep.clear();
+  redraw();
+  say(older || page.length ? `${page.length} older${back(older)}` : 'No older entries');
+}
+
+async function loadDeep(term) {
+  let rec = deep.get(term);
+  if (!rec) {
+    if (deep.size >= DEEP_KEEP) deep.delete(deep.keys().next().value);
+    deep.set(term, rec = {rows: [], cur: all[all.length - 1].time || '', done: false});
+  }
+  const [page, older] = await querylog(OLDER, term, rec.cur);
+  rec.rows = rec.rows.concat(page);
+  rec.cur = older || rec.cur;
+  rec.done = !older;
+  redraw();
+  say(older || page.length ? `${page.length} older with ${term}${back(older)}` : `No older with ${term}`);
+}
+
+// The end of the list is on screen: scrolled to the bottom, or a filter leaves part of the screen empty.
+const endInView = () => shown >= rows.length && list.scrollHeight - list.scrollTop - list.clientHeight < 200;
+const wantOlder = () => all.length > 0 && !tail.end && all.length < KEEP && !deepTerm() && endInView();
+function wantDeep() {
+  const term = deepTerm(), rec = deep.get(term);
+  return !!term && all.length > 0 && !tail.end && Date.now() - typedAt >= TYPE_PAUSE &&
+    !(rec && (rec.done || rec.rows.length >= KEEP)) && endInView();
+}
+
+async function tick() {
+  if (busy || !authed) return;
+  clearTimeout(timer);
+  const now = Date.now(), ok = now >= hold;
+  const job = !loaded ? ok && loadFirst
+    : asked || auto && !document.hidden && now >= last + auto * 1000 ? loadNew  // new entries first, older after
+    : ok && wantOlder() ? loadOlder : ok && wantDeep() ? loadDeep : null;
+  if (!job) {
+    const waits = [...(auto && !document.hidden ? [last + auto * 1000 - now] : []), ...(ok ? [] : [hold - now])];
+    if (waits.length) timer = setTimeout(tick, Math.max(50, Math.min(...waits)));
+    return;
+  }
+  busy = true;
+  try {
+    await job(deepTerm());
+  } catch (err) {
+    if (!(err instanceof AuthError)) {
+      say(err.message, true);
+      asked = false;
+      last = Date.now();    // retry after a full interval (older pages: 30s), not in a tight loop
+      hold = last + 30000;
+    }
+  }
+  busy = false;
+  tick();
+}
+
+// ---------- drawing ----------
+
+function apply() {
+  const t = terms(typed), ign = new Set(ignore);
+  rows = [];
+  greyed = new Set();
+  hidden = 0;
+  for (const part of [all, deep.get(deepTerm())?.rows || []]) {
+    for (const e of part) {
+      if (client && e.client !== client.ip) continue;
+      if (isIgnored(e, ign)) {
+        hidden++;
+        if (!showIgn) continue;
+        greyed.add(e);
+      }
+      if (t.length && !matches(t, qname(e), clientName(e).toLowerCase(), e.client || '')) continue;
+      rows.push(e);
+    }
+  }
+}
+
+function rowEl(e, today) {
+  const [label, cls] = verdict(e), t = e.time || '';
+  return el('div', {className: `row ${cls}${greyed.has(e) ? ' ign' : ''}${e === sel ? ' sel' : ''}`},
+    el('span', {className: 't'}, (t.slice(0, 10) === today ? '' : t.slice(5, 10) + ' ') + t.slice(11, 19)),
+    el('span', {className: 'c'}, clientName(e)),
+    el('span', {className: 'v'}, label),
+    el('span', {className: 'd'}, e.question?.name || ''));
+}
+
+// Put rows[from:shown] in the page (from 0: all of them again). Times are the server's own clock, as sent.
+function render(from = 0) {
+  const d = new Date(), two = n => String(n).padStart(2, '0');
+  const today = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const f = document.createDocumentFragment();
+  for (const e of rows.slice(from, shown)) f.append(rowEl(e, today));
+  if (!rows.length && loaded) f.append(el('p', {className: 'empty'}, 'Nothing to show'));
+  if (from) list.append(f); else list.replaceChildren(f);
+  // room for the date while a row from another day is shown (the oldest one tells)
+  const oldest = rows[Math.min(shown, rows.length) - 1];
+  list.style.setProperty('--tw', oldest && (oldest.time || '').slice(0, 10) !== today ? '14ch' : '8ch');
+}
+
+function details() {
+  const e = sel, box = $('details');
+  box.hidden = !e;
+  if (!e) return;
+  const q = e.question || {}, cls = verdict(e)[1];
+  let who = e.client || '';
+  if (e.client_info?.name) who = `${e.client_info.name} (${who})`;
+  if (e.client_proto) who += ' via ' + e.client_proto.toUpperCase();
+  const out = [['Time', (e.time || '').replace('T', ' ')], ['Client', who],
+    ['Query', `${q.name || ''}  ${q.type || ''} ${q.class || ''}`, 'b'],
+    ['Result', (e.reason || '') + (e.service_name ? `  (${e.service_name})` : '') + (e.f6 ? '  (now, after your change)' : ''), cls + ' b']];
+  if (e.f6) {
+    out.push(['Was', `${e.was_reason}  ${(e.was_rules || []).map(r => r.text || '').join(', ')}  (at query time)`],
+      ['Note', "'now' is AdGuard's check by name only; rules that match answer IPs or CNAMEs aren't applied there", 'dim']);
+  }
+  for (const r of e.rules || []) out.push(['Rule', `${r.text || ''}  [${lists.get(r.filter_list_id) ?? 'list ' + r.filter_list_id}]`]);
+  const answers = (e.answer || []).map(a => `${a.type || ''} ${a.value || ''} ttl ${a.ttl ?? ''}s`);
+  out.push(['Response', (e.status || '') + (answers.length ? ': ' : '') + answers.join(', ')]);
+  if (e.original_answer?.length) out.push(['Original', e.original_answer.map(a => `${a.type || ''} ${a.value || ''}`).join(', ')]);
+  out.push(['Upstream', `${e.upstream || (e.cached ? 'cache' : 'none')}  ${(+e.elapsedMs || 0).toFixed(1)}ms` + (e.cached && e.upstream ? '  cached' : '')]);
+  const btn = (text, fn) => el('button', {onclick: fn}, text);
+  box.replaceChildren(
+    el('div', {className: 'bar'},
+      btn(blockLabel(e), () => act(toggleBlock, e)), btn(ignoreLabel(e), () => act(ignoreCurrent, e)),
+      btn(client ? 'All clients' : 'Only this client', () => setClient(client ? null : {ip: e.client, label: clientName(e)})),
+      btn('Close', () => select(-1))),
+    el('dl', {}, ...out.flatMap(([k, v, c]) => [el('dt', {}, k), el('dd', {className: c || ''}, v)])));
+}
+
+function clientList() {
+  const box = $('client');
+  if (document.activeElement === box) return;  // not while it is open
+  names = new Map();
+  for (const e of all) {
+    const c = names.get(e.client) || [clientName(e), 0];
+    c[1]++;
+    names.set(e.client, c);
+  }
+  if (client && !names.has(client.ip)) names.set(client.ip, [client.label, 0]);
+  box.replaceChildren(el('option', {value: ''}, 'All clients'), ...[...names].sort((a, b) => b[1][1] - a[1][1])
+    .map(([ip, [label, n]]) => el('option', {value: ip}, `${label}${label !== ip ? ` (${ip})` : ''}  ${n}`)));
+  box.value = client ? client.ip : '';
+}
+
+// Rebuild after anything that changes all, deep, ignore, showIgn, typed or client.
+// onTop: new entries came in on top; scrolled down, the rows being read stay where they are.
+function redraw(onTop) {
+  const n = rows.length, h = list.scrollHeight, top = list.scrollTop;
+  apply();
+  if (sel && !rows.includes(sel)) sel = null;
+  if (onTop && top > 0) shown += Math.max(0, rows.length - n);
+  render();
+  list.scrollTop = onTop && top > 0 ? top + list.scrollHeight - h : top;
+  details();
+  clientList();
+  $('count').textContent = `${rows.length} shown` + (hidden ? `, ${hidden} ignored` : '');
+  $('ignBtn').textContent = `Ignored (${ignore.length})…`;
+}
+
+function refilter() {  // the filter changed: back to the top, or to the selected row if it is still there
+  shown = CHUNK;
+  redraw();
+  const i = rows.indexOf(sel);
+  if (i < 0) list.scrollTop = 0; else select(i);
+}
+
+function select(i) {
+  sel = rows[i] || null;
+  if (i >= shown) {
+    const from = shown;
+    shown = i + CHUNK;
+    render(from);
+  }
+  list.querySelector('.sel')?.classList.remove('sel');
+  list.children[i]?.classList.add('sel');
+  details();
+  list.children[i]?.scrollIntoView({block: 'nearest'});
+}
+
+// ---------- popups ----------
+
+// Modal list of choices; resolves to the chosen index, or null (Esc, Cancel, click outside).
+function choose(title, items) {
+  return new Promise(done => {
+    let pick = null;
+    const dlg = el('dialog', {className: 'menu'}, el('div', {}, el('h2', {}, title),
+      ...items.map((text, i) => el('button', {onclick: () => { pick = i; dlg.close(); }}, text)),
+      el('button', {className: 'dim', onclick: () => dlg.close()}, 'Cancel')));
+    dlg.onclick = ev => { if (ev.target === dlg) dlg.close(); };  // the backdrop
+    dlg.onkeydown = ev => {
+      const b = [...dlg.querySelectorAll('button')], step = {ArrowDown: 1, ArrowUp: -1}[ev.key];
+      if (step) { ev.preventDefault(); b[(b.indexOf(document.activeElement) + step + b.length) % b.length].focus(); }
+    };
+    dlg.onclose = () => { dlg.remove(); done(pick); };
+    document.body.append(dlg);
+    dlg.showModal();
+  });
+}
+
+// Run a button's action: one at a time, errors go to the status line.
+async function act(fn, ...args) {
+  if (acting) return;
+  acting = true;
+  try {
+    await fn(...args);
+  } catch (err) {
+    if (!(err instanceof AuthError)) say(err.message, true);
+  }
+  acting = false;
+  if (authed) redraw();
+}
+
+// ---------- ignore ----------
+
+const ignoreLabel = e => isIgnored(e) ? 'Unignore' : 'Ignore…';
+
+async function ignoreCurrent(cur) {
+  if (isIgnored(cur)) {
+    const gone = ignore.filter(d => covers(d, qname(cur)));
+    ignore = ignore.filter(d => !gone.includes(d));
+    save('ignore', ignore);
+    return say('Not ignoring ' + gone.join(', '));
+  }
+  const opts = levels(qname(cur));
+  const i = await choose('Ignore', opts.map(d => d + ' and its subdomains'));
+  if (i === null || ignore.includes(opts[i])) return;
+  ignore.push(opts[i]);
+  save('ignore', ignore);
+  say('Ignoring ' + opts[i]);
+}
+
+async function manageIgnored() {
+  while (ignore.length) {
+    const sorted = [...ignore].sort();
+    const i = await choose('Ignored domains: pick one to stop ignoring it', sorted);
+    if (i === null) return;
+    ignore = ignore.filter(d => d !== sorted[i]);
+    save('ignore', ignore);
+    redraw();
+  }
+  say('Nothing ignored');
+}
+
+// ---------- block / unblock (the curses tool's F6) ----------
+
+const blockLabel = e => e.f6 ? 'Undo rule change' : verdict(e)[0] === 'BLOCK' ? 'Unblock…' : 'Block…';
+
+// Keep what the row said at query time, and the rule edits made for it, so the same button undoes them.
+function mark(cur, ops) {
+  for (const k of ['reason', 'rules', 'service_name']) {
+    if (!('was_' + k in cur)) cur['was_' + k] = cur[k] ?? (k === 'rules' ? [] : '');
+  }
+  cur.f6 = ops;
+}
+
+async function toggleBlock(cur) {
+  if (cur.f6) return undoBlock(cur);
+  const name = qname(cur), unblock = verdict(cur)[0] === 'BLOCK', answers = cur.answer || [];
+  // Unblock offers first to remove the custom rules (list 0) that blocked this row.
+  const mine = unblock ? uniq((cur.rules || []).filter(r => r.filter_list_id === 0).map(r => r.text || ''))
+    .filter(t => t && !t.startsWith('@@')) : [];
+  const ips = unblock ? [] : answers.filter(a => a.type === 'A' || a.type === 'AAAA').map(a => a.value);
+  const cnames = unblock ? [] : uniq(answers.filter(a => a.type === 'CNAME').map(a => String(a.value).toLowerCase().replace(/\.+$/, '')));
+  const opts = uniq([...levels(name), ...cnames.flatMap(levels)]);  // AdGuard also matches ||d^ against the answer's CNAMEs
+  const extra = [];
+  if (ips.length) extra.push([`Its answer IPs: ${ips.join(', ')}`, ips]);
+  if (cnames.length > 1) extra.push([`All its CNAMEs: ${cnames.join(', ')}`, cnames]);
+  const i = await choose(unblock ? 'Unblock' : 'Block', [...mine.map(t => 'Remove ' + t),
+    ...opts.map(d => d + ' and its subdomains'), ...extra.map(x => x[0])]);
+  if (i === null) return;
+  const ops = [];
+  let rules = await userRules();  // read after the menu, so edits made meanwhile (AdGuard's own page) are kept
+  try {
+    if (i >= mine.length + opts.length) {
+      for (const rule of uniq(extra[i - mine.length - opts.length][1].map(x => `||${x}^`))) {
+        if (!rules.some(r => r.trim() === rule)) {
+          rules.push(rule);
+          ops.push(['add', rule, rules.length - 1]);
+        }
+      }
+      if (!ops.length) return say('No change: those rules are already there');
+      await setRules(rules);
+      mark(cur, ops);
+      return say(`Added ${ops.map(o => o[1]).join(', ')}`);
+    }
+    if (i < mine.length) {
+      const at = rules.findIndex(r => r.trim() === mine[i]);
+      if (at < 0) return say(`No change: ${mine[i]} is already gone`);
+      ops.push(['del', rules.splice(at, 1)[0], at]);
+      await setRules(rules);
+      return await f6Done(cur, name, ops);
+    }
+    const d = opts[i - mine.length], block = `||${d}^`, allow = '@@' + block;
+    // First drop our own opposite rule; only if AdGuard still disagrees, add a new one.
+    const [drop, add] = unblock ? [block, allow] : [allow, block];
+    const at = rules.findIndex(r => r.trim() === drop);
+    let needAdd = true;
+    if (at >= 0) {
+      ops.push(['del', rules.splice(at, 1)[0], at]);
+      await setRules(rules);
+      // AdGuard's check is by name only, so a row blocked by some other rule (e.g. an answer-IP rule)
+      // still needs the allow rule even if the check says fine.
+      const others = (cur.rules || []).some(r => r.text !== drop);
+      needAdd = (verdict(await checkHost(name))[0] === 'BLOCK') === unblock || unblock && others;
+    }
+    if (needAdd && !rules.some(r => r.trim() === add)) {
+      rules.push(add);
+      ops.push(['add', add, rules.length - 1]);
+      await setRules(rules);
+    }
+    if (!ops.length) return say(`No change: ${add} is already there`);
+    await f6Done(cur, name, ops);
+  } catch (err) {
+    if (ops.length) mark(cur, ops);  // a request failed part way: what was changed can still be undone
+    throw err;
+  }
+}
+
+// Show AdGuard's new verdict on the row.
+async function f6Done(cur, name, ops) {
+  mark(cur, ops);
+  const check = await checkHost(name);
+  cur.reason = check.reason || '';
+  cur.rules = check.rules || [];
+  cur.service_name = check.service_name || '';
+  say(`${ops.map(([op, r]) => (op === 'del' ? 'Removed ' : 'Added ') + r).join('; ')}; ${name} is now ${verdict(check)[0] || 'not blocked'}`);
+}
+
+async function undoBlock(cur) {
+  let rules = await userRules();
+  const undone = [];
+  for (const [op, rule, i] of [...cur.f6].reverse()) {
+    if (op === 'add') {
+      rules = rules.filter(r => r.trim() !== rule);
+      undone.push('removed ' + rule);
+    } else if (!rules.some(r => r.trim() === rule.trim())) {
+      rules.splice(Math.min(i, rules.length), 0, rule);  // back where it was
+      undone.push('restored ' + rule);
+    }
+  }
+  await setRules(rules);  // only now is the undo spent: a failed request keeps it
+  delete cur.f6;
+  for (const k of ['reason', 'rules', 'service_name']) {
+    cur[k] = cur['was_' + k];
+    delete cur['was_' + k];
+  }
+  say('Undone: ' + undone.join('; '));
+}
+
+async function rowMenu(e) {
+  const i = await choose(qname(e), [blockLabel(e), ignoreLabel(e)]);
+  if (i !== null) await act(i ? ignoreCurrent : toggleBlock, e);
+}
+
+// ---------- custom rules ----------
+
+const rulesText = rules => rules.join('\n').replace(/\n+$/, '');
+const rulesDirty = () => rulesText([$('rulesText').value]) !== rulesText(savedRules);
+
+async function openRules() {
+  savedRules = await userRules();
+  $('rulesText').value = rulesText(savedRules);
+  $('rulesMsg').textContent = `${savedRules.length} rules`;
+  $('rules').showModal();
+}
+
+async function saveRules() {
+  const text = rulesText([$('rulesText').value]), mine = text ? text.split('\n') : [];
+  let rules = await userRules();
+  if (rulesText(rules) !== rulesText(savedRules)) {
+    // changed on the server meanwhile (AdGuard's own page): replay our edits on that list by rule text, so both are kept
+    const gone = savedRules.filter(r => !mine.includes(r)), added = mine.filter(r => !savedRules.includes(r));
+    rules = rules.filter(r => !gone.includes(r));
+    rules.push(...added.filter(r => !rules.includes(r)));
+  } else {
+    rules = mine;
+  }
+  await setRules(rules);
+  savedRules = rules;
+  $('rulesText').value = rulesText(rules);
+  $('rulesMsg').textContent = `Saved, ${rules.length} rules`;
+}
+
+function closeRules() {
+  if (!rulesDirty() || confirm('Discard the unsaved changes?')) $('rules').close();
+}
+
+// ---------- login ----------
+
+function showLogin(error) {
+  authed = false;
+  clearTimeout(timer);
+  for (const d of document.querySelectorAll('dialog[open]')) d.close();
+  $('app').hidden = true;
+  $('login').hidden = false;
+  $('loginErr').textContent = error || '';
+}
+
+function start() {
+  authed = true;
+  $('login').hidden = true;
+  $('app').hidden = false;
+  api('filtering/status').then(got => {
+    lists = new Map([[0, 'Custom filtering rules'],
+      ...[...got?.filters || [], ...got?.whitelist_filters || []].map(f => [f.id, f.name || f.url || ''])]);
+    details();
+  }).catch(() => {});  // only labels in the details pane
+  asked = true;
+  hold = 0;
+  redraw();
+  tick();
+}
+
+async function logIn(name, password) {
+  $('loginErr').textContent = 'Logging in…';
+  try {
+    await api('login', {name, password});
+    await api('status');
+  } catch (err) {
+    $('loginErr').textContent = 'Login failed: ' + (err instanceof AuthError ? 'the session cookie did not come back (cookies blocked?)' : err.message);
+    return;
+  }
+  $('password').value = '';
+  start();
+}
+
+async function logOut() {
+  let error = '';
+  try {
+    // AdGuard answers with a redirect to its own login page, which this site doesn't have: don't follow it
+    await fetch('/control/logout', {credentials: 'same-origin', redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT)});
+  } catch (err) {
+    error = 'The logout request failed, the session may still be open: ' + err.message;
+  }
+  all = [];
+  loaded = false;
+  deep.clear();
+  redraw();
+  showLogin(error);
+}
+
+function setClient(c) {
+  client = c;
+  save('client', c);
+  refilter();
+  tick();
+}
+
+function setFilter(text) {
+  if ($('filter').value !== text) $('filter').value = text;
+  typed = text;
+  typedAt = Date.now();
+  refilter();
+  setTimeout(tick, TYPE_PAUSE + 20);
+}
+
+// ---------- events ----------
+
+$('login').onsubmit = ev => { ev.preventDefault(); logIn($('name').value, $('password').value); };
+$('logout').onclick = () => { if (confirm('Log out?')) logOut(); };
+$('filter').oninput = ev => setFilter(ev.target.value);
+$('client').onchange = ev => {
+  const ip = ev.target.value;
+  ev.target.blur();
+  setClient(ip ? {ip, label: names.get(ip)?.[0] || ip} : null);
+};
+$('showIgn').onchange = ev => { showIgn = ev.target.checked; redraw(); tick(); };
+$('ignBtn').onclick = () => act(manageIgnored);
+$('auto').append(...AUTO.map(s => el('option', {value: s}, s ? `Auto ${s}s` : 'Auto off')));
+$('auto').onchange = ev => { auto = +ev.target.value; last = Date.now(); tick(); };
+$('refresh').onclick = () => { asked = true; hold = 0; say('Refreshing…'); tick(); };
+$('rulesBtn').onclick = () => act(openRules);
+$('rulesSave').onclick = () => saveRules().catch(err => { $('rulesMsg').textContent = err.message; });
+$('rulesClose').onclick = closeRules;
+$('rules').addEventListener('cancel', ev => { ev.preventDefault(); closeRules(); });  // Esc
+
+list.onclick = ev => {
+  const row = ev.target.closest('.row');
+  if (!row) return;
+  const i = Array.prototype.indexOf.call(list.children, row), e = rows[i];
+  // like the curses tool: the client of the selected row filters by it (and back)
+  if (e === sel && ev.target.classList.contains('c')) setClient(client ? null : {ip: e.client, label: clientName(e)});
+  else select(i);
+};
+list.onscroll = () => {
+  if (list.scrollHeight - list.scrollTop - list.clientHeight >= 200) return;
+  if (shown < rows.length) {
+    const from = shown;
+    shown += CHUNK;
+    render(from);
+  } else {
+    tick();
+  }
+};
+document.addEventListener('visibilitychange', tick);  // auto refresh rests while the page is hidden
+
+document.addEventListener('keydown', ev => {
+  if (!authed || ev.ctrlKey || ev.metaKey || ev.altKey || document.querySelector('dialog[open]')) return;
+  const t = ev.target, filter = $('filter');
+  if (t !== filter && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)) return;
+  const page = Math.max(1, Math.floor(list.clientHeight / (list.firstElementChild?.offsetHeight || 20)) - 1);
+  const move = {ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page}[ev.key];
+  if (move) {
+    ev.preventDefault();
+    if (rows.length) select(Math.max(0, Math.min(rows.length - 1, rows.indexOf(sel) + move)));
+  } else if (ev.key === 'Enter') {
+    if (sel && t.tagName !== 'BUTTON') rowMenu(sel);
+  } else if (ev.key === 'Escape') {
+    if (typed) setFilter(''); else select(-1);
+  } else if (t !== filter && (ev.key === 'Backspace' || ev.key.length === 1 && !(ev.key === ' ' && t.tagName === 'BUTTON'))) {
+    filter.focus();  // the key then types into the filter
+  }
+});
+
+api('status').then(start, err => { if (!(err instanceof AuthError)) showLogin(err.message); });
+</script>
+</body>
+</html>
