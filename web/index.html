@@ -116,7 +116,7 @@ const FIRST = 100;           // first load
 const OLDER = 500;           // page size for older entries, fetched while the end of the list is in view
 const PAGES = [20, 100, 500];  // refresh page sizes: small first, bigger only for a long gap
 const KEEP = 5000;           // entries kept in the list (and per server search)
-const AUTO = [5, 10, 30, 0]; // auto refresh choices in seconds (0 = off)
+const AUTO = [1, 2, 5, 10, 30, 0]; // auto refresh choices in seconds (0 = off); the wait starts after each fetch ends, so 1s can't pile up
 const TYPE_PAUSE = 400;      // ms after the last typed key before the server is asked for older matches
 const CHUNK = 300;           // rows put in the page at a time
 const TIMEOUT = 15000;
@@ -146,7 +146,7 @@ let client = load('client', null);  // {ip, label} while showing one client
 let ignore = load('ignore', []);
 let lists = new Map();              // filter list id -> name
 let names = new Map();              // client ip -> [label, queries loaded]
-let auto = AUTO[0], last = 0, asked = false, hold = 0, busy = false, timer = 0, acting = false, pending = 0;
+let auto = 5, last = 0, asked = false, hold = 0, busy = false, timer = 0, acting = false, pending = 0;
 let savedRules = [];
 
 // ---------- server ----------
@@ -746,6 +746,7 @@ $('client').onchange = ev => {
 $('showIgn').onchange = ev => { showIgn = ev.target.checked; redraw(); tick(); };
 $('ignBtn').onclick = () => act(manageIgnored);
 $('auto').append(...AUTO.map(s => el('option', {value: s}, s ? `Auto ${s}s` : 'Auto off')));
+$('auto').value = auto;
 $('auto').onchange = ev => { auto = +ev.target.value; last = Date.now(); tick(); };
 $('refresh').onclick = () => { asked = true; hold = 0; say('Refreshing…'); tick(); };
 $('rulesBtn').onclick = () => act(openRules);
