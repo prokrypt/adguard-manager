@@ -32,8 +32,10 @@ header { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; paddin
 
 /* overflow-anchor off: redraw() keeps the rows being read in place itself */
 #list { flex: 1; overflow-y: auto; overflow-anchor: none; --tw: 8ch; font: 13px/1.65 ui-monospace, Menlo, Consolas, monospace; }
-.row { display: grid; grid-template: "t c v d" / var(--tw) 18ch 5ch 1fr; gap: 0 1ch; padding: 0 .5rem; cursor: default; }
+.row { display: grid; grid-template: "t c v d b" / var(--tw) 18ch 5ch 1fr auto; gap: 0 1ch; padding: 0 .5rem; cursor: default; align-items: center; }
 .row > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acts { grid-area: b; display: flex; gap: .3rem; }
+.acts button { padding: 0 .5em; font-size: 12px; line-height: 1.5; color: var(--fg); }
 .t { grid-area: t; opacity: .75; }
 .c { grid-area: c; }
 .v { grid-area: v; font-weight: bold; }
@@ -68,7 +70,10 @@ dialog > div { display: flex; flex-direction: column; gap: .4rem; padding: .8rem
 @media (max-width: 640px) {
   input, select, textarea { font-size: 16px; }  /* smaller text makes iOS zoom the page on focus */
   #filter { flex-basis: 100%; }
-  .row { grid-template: "d d v" "t c c" / var(--tw) 1fr auto; padding: .3rem .5rem; border-bottom: 1px solid var(--line); line-height: 1.4; }
+  .row { grid-template: "d d v b" "t c c b" / var(--tw) 1fr auto auto; padding: .3rem .5rem; border-bottom: 1px solid var(--line); line-height: 1.4; }
+  .acts button { font-size: 14px; padding: .35em .7em; }  /* finger-sized */
+  /* rounded screen corners cut into the footer's ends */
+  footer { padding: .3rem 1.5rem .6rem; }
   .t, .c { font-size: 12px; opacity: .75; }
 }
 </style>
@@ -354,7 +359,9 @@ function rowEl(e, today) {
     el('span', {className: 't'}, (t.slice(0, 10) === today ? '' : t.slice(5, 10) + ' ') + t.slice(11, 19)),
     el('span', {className: 'c'}, clientName(e)),
     el('span', {className: 'v'}, label),
-    el('span', {className: 'd'}, e.question?.name || ''));
+    el('span', {className: 'd'}, e.question?.name || ''),
+    el('span', {className: 'acts'}, el('button', {name: 'block'}, blockLabel(e).replace('…', '').replace(' rule change', '')),
+      el('button', {name: 'ignore'}, ignoreLabel(e).replace('…', ''))));
 }
 
 // Put rows[from:shown] in the page (from 0: all of them again). Times are the server's own clock, as sent.
@@ -749,7 +756,8 @@ $('rules').addEventListener('cancel', ev => { ev.preventDefault(); closeRules();
 list.onclick = ev => {
   const row = ev.target.closest('.row');
   if (!row) return;
-  const i = Array.prototype.indexOf.call(list.children, row), e = rows[i];
+  const i = Array.prototype.indexOf.call(list.children, row), e = rows[i], a = ev.target.closest('button')?.name;
+  if (a) { select(i); return act(a === 'block' ? toggleBlock : ignoreCurrent, e); }
   // like the curses tool: the client of the selected row filters by it (and back)
   if (e === sel && ev.target.classList.contains('c')) setClient(client ? null : {ip: e.client, label: clientName(e)});
   else select(i);
