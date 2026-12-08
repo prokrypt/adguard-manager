@@ -18,6 +18,7 @@ logged out.
 import concurrent.futures
 import curses
 import http.client
+import ipaddress
 import json
 import os
 import sys
@@ -700,6 +701,27 @@ def verdict(entry):
 def client_name(entry):
     info = entry.get("client_info") or {}
     return info.get("name") or entry.get("client", "")
+
+
+def ip_rule(ips):
+    """One block rule for answer IPs: ||ip^ for one, else a regex listing them all, so the rule
+    list gets one line: /^(185.59.220.(162|165)|195.181.170.85)$/. AdGuard matches answer IPs
+    against regex rules too (checked 2026-11-28). IPv4s sharing their first three numbers are
+    grouped; dots stay unescaped, which is exact here: the rule is anchored, and an IPv4 has
+    exactly three non-digits, so each "." can only match a dot. Sorted, so the same set gives
+    the same rule and F6 sees it's already there."""
+    ips = list(dict.fromkeys(ips))
+    if len(ips) == 1:
+        return f"||{ips[0]}^"
+    v4, v6 = {}, []
+    for ip in sorted(ips, key=lambda s: (":" in s, ipaddress.ip_address(s))):
+        if ":" in ip:
+            v6.append(ip)
+        else:
+            head, last = ip.rsplit(".", 1)
+            v4.setdefault(head, []).append(last)
+    parts = [f"{h}.{t[0]}" if len(t) == 1 else f"{h}.({'|'.join(t)})" for h, t in v4.items()] + v6
+    return "/^(" + "|".join(parts) + ")$/"
 
 
 def qname(entry):
@@ -1416,7 +1438,7 @@ class LogView:
                                                        if a.get("type") == "CNAME"))
         if not self.part:  # AdGuard also matches ||d^ against the answer's CNAMEs
             opts += [d for c in cnames for d in levels(c) if d not in opts]
-        extra = [(f"Its answer IPs: {', '.join(ips)}", [f"||{ip}^" for ip in ips])] if ips else []
+        extra = [(f"Its answer IPs: {', '.join(ips)}", [ip_rule(ips)])] if ips else []
         if len(cnames) > 1:
             extra.append((f"All its CNAMEs: {', '.join(cnames)}", [f"||{c}^" for c in cnames]))
         # A clicked domain part is used directly, without the menu.
