@@ -131,7 +131,15 @@ function el(tag, props, ...kids) {  // kids are nodes or text, never markup
   return n;
 }
 function load(k, d) { try { return JSON.parse(localStorage.getItem('agm.' + k)) ?? d; } catch { return d; } }
-function save(k, v) { try { localStorage.setItem('agm.' + k, JSON.stringify(v)); } catch {} }
+// localStorage lands on disk (flash): changes wait a minute and go out in one batch, or when the page goes away.
+const unsaved = {};
+let flushTimer = 0;
+function save(k, v) { unsaved[k] = v; flushTimer ||= setTimeout(flush, 60000); }
+function flush() {
+  clearTimeout(flushTimer); flushTimer = 0;
+  for (const k in unsaved) { try { localStorage.setItem('agm.' + k, JSON.stringify(unsaved[k])); } catch {} delete unsaved[k]; }
+}
+addEventListener('pagehide', flush);
 function say(text, bad) { $('msg').textContent = text; $('msg').className = bad ? 'err' : ''; }
 
 let authed = false;
